@@ -253,7 +253,7 @@ test('requests a small single-subject transparent wideshot for later #00B140 com
   const prompt = calls[0].options.body.get('prompt');
   assert.match(prompt, /한 마리/);
   assert.match(prompt, /편안하게 앉아 있는/);
-  assert.match(prompt, /정면에 가까운 가벼운 반측면/);
+  assert.match(prompt, /코와 가슴이 화면 왼쪽 앞을 향하는 반좌측/);
   assert.match(prompt, /꼬리가 없는 개체에는 꼬리를 그리지/);
   assert.match(prompt, /20\s*[°도]/);
   assert.match(prompt, /4\s*:\s*3/);
