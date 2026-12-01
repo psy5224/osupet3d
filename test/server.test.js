@@ -26,6 +26,10 @@ function createPng(width, height, { opaque = false, colorType = 6, pixels = [] }
 }
 
 const fixturePixels = [
+  // These endpoints make the alpha bounds exactly the 1036-pixel target height,
+  // so this fixture can still check exact colors without resampling.
+  { x: 1152, y: 346, rgba: [97, 58, 23, 255], expected: [97, 58, 23, 255] },
+  { x: 1156, y: 1381, rgba: [200, 100, 50, 128], expected: [100, 138, 57, 255] },
   { x: 1152, y: 864, rgba: [0, 0, 0, 255], expected: [0, 0, 0, 255] },
   { x: 1153, y: 864, rgba: [97, 58, 23, 255], expected: [97, 58, 23, 255] },
   { x: 1154, y: 864, rgba: [12, 34, 230, 255], expected: [12, 34, 230, 255] },
@@ -194,7 +198,7 @@ test('uses one image API call and composites a 2304×1728 opaque PNG onto exact 
   assert.equal(output.width, 2304);
   assert.equal(output.height, 1728);
   const translatedPixels = fixturePixels.filter(({ rgba }) => rgba[3] > 0)
-    .map(pixel => ({ ...pixel, x: pixel.x - 3, y: pixel.y - 1 }));
+    .map(pixel => ({ ...pixel, x: pixel.x - 3 }));
   for (const { x, y, expected } of translatedPixels) {
     assert.deepEqual(pixelAt(output, x, y), expected, 'translated/composited pixel at ' + x + ',' + y);
   }
@@ -227,7 +231,7 @@ test('uses one image API call and composites a 2304×1728 opaque PNG onto exact 
   }
 });
 
-test('centers a tall offset foreground without scaling, resampling, or changing its proportions', async () => {
+test('shrinks the full alpha bounds of a tall foreground to 60% height while preserving proportions and centering', async () => {
   const original = { left: 80, top: 20, width: 600, height: 1600 };
   const b64_json = foregroundFixture(original);
   upstream = () => Response.json({ data: [{ b64_json }] });
@@ -236,26 +240,81 @@ test('centers a tall offset foreground without scaling, resampling, or changing 
   const output = decodedOutput(response.body);
   assert.equal(output.width, 2304);
   assert.equal(output.height, 1728);
-  const source = PNG.sync.read(Buffer.from(b64_json, 'base64'));
-  const { left, top } = assertCenteredTranslation(output, source, original);
-  assert.equal(left, 852);
-  assert.equal(top, 64);
+  const height = Math.floor(1728 * 0.60);
+  const width = Math.round(original.width * height / original.height);
+  const left = Math.floor((output.width - width) / 2);
+  const top = Math.floor((output.height - height) / 2);
+  assert.equal(height, 1036);
+  assert.equal(width, 389);
+  assert.deepEqual(foregroundBounds(output), {
+    left, top, right: left + width - 1, bottom: top + height - 1, width, height
+  }, 'the partially transparent outer border must count toward the full subject bounds');
 
-  const middleY = top + Math.floor(original.height / 2);
-  assert.deepEqual(pixelAt(output, left + 180, middleY), [0, 0, 0, 255], 'opaque black fur must stay black');
-  assert.deepEqual(pixelAt(output, left + 300, middleY), [97, 58, 23, 255]);
-  assert.deepEqual(pixelAt(output, left + 420, middleY), [12, 34, 230, 255]);
+  const middleY = top + Math.floor(height / 2);
+  assert.deepEqual(pixelAt(output, left + Math.floor(width * 0.3), middleY), [0, 0, 0, 255], 'opaque black fur must stay black');
+  assert.deepEqual(pixelAt(output, left + Math.floor(width * 0.5), middleY), [97, 58, 23, 255]);
+  assert.deepEqual(pixelAt(output, left + Math.floor(width * 0.7), middleY), [12, 34, 230, 255]);
   assert.deepEqual(pixelAt(output, left + 2, middleY), [100, 138, 57, 255],
     'the semi-transparent boundary must be alpha-composited once onto #00B140');
-  assert.deepEqual(pixelAt(output, left + 300, top + 2), [100, 138, 57, 255]);
+  assert.deepEqual(pixelAt(output, left + Math.floor(width / 2), top + 2), [100, 138, 57, 255]);
   for (const [x, y] of [[0, 0], [2303, 1727], [80, 20], [left - 1, middleY]]) {
     assert.deepEqual(pixelAt(output, x, y), [0, 177, 64, 255], 'empty canvas stays exactly #00B140');
   }
-  assert.equal(calls.length, 1, 'translation and compositing must not request another paid generation');
+  assert.equal(calls.length, 1, 'resizing and compositing must not request another paid generation');
 });
 
-test('centers a small odd-sized foreground at integer coordinates without enlarging or smoothing it', async () => {
+test('enlarges a small foreground to the same target height with uniform scale, centered colors, and alpha edges', async () => {
   const original = { left: 150, top: 40, width: 121, height: 333 };
+  const b64_json = foregroundFixture(original);
+  upstream = () => Response.json({ data: [{ b64_json }] });
+  const response = await request('/api/generate', { method: 'POST', body: { images: [image] } });
+  assert.equal(response.status, 200, response.body.error);
+  const output = decodedOutput(response.body);
+  const height = Math.floor(1728 * 0.60);
+  const width = Math.round(original.width * height / original.height);
+  const left = Math.floor((output.width - width) / 2);
+  const top = Math.floor((output.height - height) / 2);
+  assert.equal(width, 376);
+  assert.deepEqual(foregroundBounds(output), {
+    left, top, right: left + width - 1, bottom: top + height - 1, width, height
+  });
+  const middleY = top + Math.floor(height / 2);
+  assert.deepEqual(pixelAt(output, left + Math.floor(width * 0.3), middleY), [0, 0, 0, 255]);
+  assert.deepEqual(pixelAt(output, left + Math.floor(width * 0.5), middleY), [97, 58, 23, 255]);
+  assert.deepEqual(pixelAt(output, left + Math.floor(width * 0.7), middleY), [12, 34, 230, 255]);
+  assert.deepEqual(pixelAt(output, left + 2, middleY), [100, 138, 57, 255]);
+  assert.deepEqual(pixelAt(output, left + Math.floor(width / 2), top + 2), [100, 138, 57, 255]);
+  assert.deepEqual(pixelAt(output, 150, 40), [0, 177, 64, 255], 'the previous offset position must be cleared');
+  assert.equal(calls.length, 1);
+});
+
+test('fits an unusually wide foreground to the canvas width without cropping or stretching the subject', async () => {
+  const original = { left: 50, top: 50, width: 2200, height: 600 };
+  const b64_json = foregroundFixture(original);
+  upstream = () => Response.json({ data: [{ b64_json }] });
+  const response = await request('/api/generate', { method: 'POST', body: { images: [image] } });
+  assert.equal(response.status, 200, response.body.error);
+  const output = decodedOutput(response.body);
+  const width = 2304;
+  const height = Math.round(original.height * width / original.width);
+  const top = Math.floor((output.height - height) / 2);
+  assert.equal(height, 628);
+  assert.deepEqual(foregroundBounds(output), {
+    left: 0, top, right: width - 1, bottom: top + height - 1, width, height
+  }, 'a wide subject must fit in full even when its height cannot reach 60%');
+  const middleY = top + Math.floor(height / 2);
+  assert.deepEqual(pixelAt(output, 0, middleY), [100, 138, 57, 255], 'left fur edge must remain visible');
+  assert.deepEqual(pixelAt(output, width - 1, middleY), [100, 138, 57, 255], 'right fur edge must remain visible');
+  assert.deepEqual(pixelAt(output, Math.floor(width * 0.3), middleY), [0, 0, 0, 255]);
+  assert.deepEqual(pixelAt(output, Math.floor(width * 0.5), middleY), [97, 58, 23, 255]);
+  assert.deepEqual(pixelAt(output, Math.floor(width * 0.7), middleY), [12, 34, 230, 255]);
+  assert.deepEqual(pixelAt(output, Math.floor(width / 2), top - 1), [0, 177, 64, 255]);
+  assert.deepEqual(pixelAt(output, Math.floor(width / 2), top + height), [0, 177, 64, 255]);
+  assert.equal(calls.length, 1);
+});
+
+test('a foreground exactly at the 1036-pixel height limit is centered without resizing its pixels', async () => {
+  const original = { left: 20, top: 30, width: 121, height: 1036 };
   const b64_json = foregroundFixture(original);
   upstream = () => Response.json({ data: [{ b64_json }] });
   const response = await request('/api/generate', { method: 'POST', body: { images: [image] } });
@@ -264,14 +323,11 @@ test('centers a small odd-sized foreground at integer coordinates without enlarg
   const source = PNG.sync.read(Buffer.from(b64_json, 'base64'));
   const { left, top } = assertCenteredTranslation(output, source, original);
   assert.equal(left, 1091);
-  assert.equal(top, 697);
-  assert.deepEqual(pixelAt(output, left + 2, top + 100), [100, 138, 57, 255]);
-  assert.deepEqual(pixelAt(output, left + 60, top + 100), [97, 58, 23, 255]);
-  assert.deepEqual(pixelAt(output, 150, 40), [0, 177, 64, 255], 'the previous offset position must be cleared');
+  assert.equal(top, 346);
   assert.equal(calls.length, 1);
 });
 
-test('requests a standing pet at the reference scale with the updated side view, gaze, fur, and green background requirements', async () => {
+test('requests a standing pet at the common 60% height target with the existing pose and background requirements', async () => {
   const response = await request('/api/generate', { method: 'POST', body: { images: [image] } });
   assert.equal(response.status, 200, response.body.error);
   const prompt = calls[0].options.body.get('prompt');
@@ -285,9 +341,9 @@ test('requests a standing pet at the reference scale with the updated side view,
   assert.match(prompt, /생식기나 성별[^\n]*표현하지/);
   assert.match(prompt, /4\s*:\s*3/);
   assert.match(prompt, /고정 와이드숏/);
-  assert.match(prompt, /참고 전신 사진[^\n]*크기와 비율을 유지/);
-  assert.match(prompt, /첫 번째 사진을 구도와 크기의 기준/);
-  assert.match(prompt, /화면 중앙에 두고 확대하거나 축소하지/);
+  assert.match(prompt, /전신 높이를 화면 높이의 60%로 맞춰/);
+  assert.match(prompt, /화면 중앙/);
+  assert.doesNotMatch(prompt, /확대하거나 축소하지|작은 개체는 원래 화면 비율을 유지하고 확대하지|60% 이하/);
   assert.doesNotMatch(prompt, /35%|60~70%|20\s*[°도]|편안하게 앉아/);
   assert.match(prompt, /투명/);
   assert.match(prompt, /#00B140/i);

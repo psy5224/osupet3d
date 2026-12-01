@@ -12,6 +12,7 @@ const APP_INFO = {
 };
 const OUTPUT_WIDTH = 2304;
 const OUTPUT_HEIGHT = 1728;
+const SUBJECT_HEIGHT_PERCENT = 60;
 const BACKGROUND_RGB = { red: 0, green: 177, blue: 64 }; // #00B140
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -95,7 +96,7 @@ const PROMPT = `참고 사진은 같은 반려동물 한 마리의 사진입니�
 복부에서 뒷다리 안쪽까지 모든 표면을 주변과 같은 색상, 길이, 밀도, 질감의 자연스러운 털로 연속되게 덮어 주세요. 생식기나 성별을 구분할 수 있는 신체적 특징은 표현하지 마세요. 하복부는 불필요한 돌출부 없이 매끄러운 털 실루엣으로 표현해 주세요.
 
 화면 구성과 크기
-가로 4:3 고정 와이드숏입니다. 참고 전신 사진에서 동물이 화면 안에서 차지하는 크기와 비율을 유지해 주세요. 여러 장이면 귀·발·꼬리까지 전신이 보이는 첫 번째 사진을 구도와 크기의 기준으로 삼고, 다른 사진은 외형 디테일을 참고해 주세요. 얼굴 클로즈업만 있는 경우에는 개체의 자연스러운 신체 비율에 맞춰 전신을 담아 주세요. 동물은 화면 중앙에 두고 확대하거나 축소하지 마세요. 귀 끝, 네 발의 발끝, 확인되는 꼬리 끝까지 모두 프레임 안에 담고 과도한 원근 왜곡을 피해주세요.
+가로 4:3 고정 와이드숏입니다. 동물을 화면 중앙에 배치하고, 귀·발·확인되는 꼬리 끝까지 포함한 전신 높이를 화면 높이의 ${SUBJECT_HEIGHT_PERCENT}%로 맞춰 주세요. 참고 사진에 작게 담긴 동물도 같은 기준을 적용해 주세요. 전신 사진은 실제 체형과 신체 비율을, 다른 사진은 선명하게 보이는 부위의 특징을 참고해 주세요. 가로로 긴 개체도 귀와 발, 꼬리 끝까지 프레임 안에 온전히 담고 과도한 원근 왜곡을 피해주세요.
 
 배경과 이미지 품질
 최종 배경은 균일한 크로마키 그린 #00B140(RGB 0, 177, 64)으로 합성됩니다. 지금은 동물만 정교하게 분리한 투명 배경 PNG를 생성해 주세요. 바닥과 벽, 수평선은 보이지 않게 하고 발밑 그림자, 반사, 그라데이션, 배경 조명과 녹색 색번짐은 제외해 주세요. 무늬 사이의 털과 가는 수염, 귀·꼬리 가장자리는 실제 사진처럼 섬세하게 살리고, 몸 바깥과 다리 사이의 빈 공간은 완전히 투명하게 두세요. 소품, 목줄 등 액세서리, 텍스트, 장식 요소는 추가하지 마세요.`;
@@ -121,19 +122,67 @@ function getSubjectBounds({ data, width, height }) {
   return { left, top, width: right - left + 1, height: bottom - top + 1 };
 }
 
-function centerSubject(image) {
-  const box = getSubjectBounds(image);
-  const left = Math.floor((image.width - box.width) / 2);
-  const top = Math.floor((image.height - box.height) / 2);
-  if (left === box.left && top === box.top) return;
+function sampleRanges(sourceSize, outputSize) {
+  const step = sourceSize / outputSize;
+  // A one-pixel footprint interpolates neighbors on enlargement; a wider one averages on reduction.
+  const span = Math.max(1, step);
+  return Array.from({ length: outputSize }, (_, i) => {
+    const start = Math.max(0, Math.min(sourceSize - span, (i + 0.5) * step - span / 2));
+    return [start, Math.min(sourceSize, start + span)];
+  });
+}
 
-  // Copy whole RGBA rows without resampling, including partially transparent fur.
+function drawResizedSubject(image, box, output, frame) {
+  const rows = sampleRanges(box.height, frame.height);
+  const columns = sampleRanges(box.width, frame.width);
+  for (let y = 0; y < frame.height; y++) {
+    const [y0, y1] = rows[y];
+    for (let x = 0; x < frame.width; x++) {
+      const [x0, x1] = columns[x];
+      let alpha = 0, red = 0, green = 0, blue = 0;
+      for (let sy = Math.floor(y0); sy < y1; sy++) {
+        const dy = Math.min(y1, sy + 1) - Math.max(y0, sy);
+        for (let sx = Math.floor(x0); sx < x1; sx++) {
+          const dx = Math.min(x1, sx + 1) - Math.max(x0, sx);
+          const src = ((box.top + sy) * image.width + box.left + sx) * 4;
+          const weight = dx * dy * image.data[src + 3];
+          alpha += weight;
+          red += weight * image.data[src];
+          green += weight * image.data[src + 1];
+          blue += weight * image.data[src + 2];
+        }
+      }
+      if (alpha === 0) continue;
+      const dst = ((frame.top + y) * image.width + frame.left + x) * 4;
+      output[dst] = Math.round(red / alpha);
+      output[dst + 1] = Math.round(green / alpha);
+      output[dst + 2] = Math.round(blue / alpha);
+      output[dst + 3] = Math.round(alpha / ((x1 - x0) * (y1 - y0)));
+    }
+  }
+}
+
+function fitAndCenterSubject(image) {
+  const box = getSubjectBounds(image);
+  const targetHeight = Math.floor(image.height * SUBJECT_HEIGHT_PERCENT / 100);
+  const scale = Math.min(targetHeight / box.height, image.width / box.width);
+  const height = Math.max(1, Math.round(box.height * scale));
+  const width = Math.max(1, Math.round(box.width * scale));
+  const left = Math.floor((image.width - width) / 2);
+  const top = Math.floor((image.height - height) / 2);
+  const sameSize = height === box.height && width === box.width;
+  if (sameSize && left === box.left && top === box.top) return;
+
   const output = Buffer.alloc(image.data.length);
-  const rowBytes = box.width * 4;
-  for (let y = 0; y < box.height; y++) {
-    const src = ((box.top + y) * image.width + box.left) * 4;
-    const dst = ((top + y) * image.width + left) * 4;
-    image.data.copy(output, dst, src, src + rowBytes);
+  if (!sameSize) {
+    drawResizedSubject(image, box, output, { left, top, width, height });
+  } else {
+    const rowBytes = width * 4;
+    for (let y = 0; y < height; y++) {
+      const src = ((box.top + y) * image.width + box.left) * 4;
+      const dst = ((top + y) * image.width + left) * 4;
+      image.data.copy(output, dst, src, src + rowBytes);
+    }
   }
   image.data = output;
 }
@@ -152,7 +201,7 @@ async function composeOutput(b64) {
   await new Promise((resolve, reject) => {
     image.parse(png, error => error ? reject(error) : resolve());
   });
-  centerSubject(image);
+  fitAndCenterSubject(image);
   // Encoding RGBA as RGB blends the fur edges against the chosen background.
   return new Promise((resolve, reject) => {
     const chunks = [];
