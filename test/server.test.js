@@ -83,6 +83,35 @@ function foregroundBounds(png) {
   return { left, top, right, bottom, width: right - left + 1, height: bottom - top + 1 };
 }
 
+function assertCenteredTranslation(output, source, original) {
+  const left = Math.floor((output.width - original.width) / 2);
+  const top = Math.floor((output.height - original.height) / 2);
+  assert.deepEqual(foregroundBounds(output), {
+    left,
+    top,
+    right: left + original.width - 1,
+    bottom: top + original.height - 1,
+    width: original.width,
+    height: original.height
+  });
+  const background = [0, 177, 64];
+  for (let y = 0; y < original.height; y += 1) {
+    const expectedRow = Buffer.alloc(original.width * 4);
+    for (let x = 0; x < original.width; x += 1) {
+      const sourceOffset = ((original.top + y) * source.width + original.left + x) * 4;
+      const alpha = source.data[sourceOffset + 3] / 255;
+      for (let channel = 0; channel < 3; channel += 1) {
+        expectedRow[x * 4 + channel] = Math.round(source.data[sourceOffset + channel] * alpha + background[channel] * (1 - alpha));
+      }
+      expectedRow[x * 4 + 3] = 255;
+    }
+    const outputOffset = ((top + y) * output.width + left) * 4;
+    assert.deepEqual(output.data.subarray(outputOffset, outputOffset + expectedRow.length), expectedRow,
+      'foreground row ' + y + ' must be translated without scaling or resampling');
+  }
+  return { left, top };
+}
+
 let calls;
 let upstream;
 
@@ -164,10 +193,13 @@ test('uses one image API call and composites a 2304×1728 opaque PNG onto exact 
   const output = decodedOutput(response.body);
   assert.equal(output.width, 2304);
   assert.equal(output.height, 1728);
-  for (const { x, y, expected } of fixturePixels) {
-    assert.deepEqual(pixelAt(output, x, y), expected, 'composited pixel at ' + x + ',' + y);
+  const translatedPixels = fixturePixels.filter(({ rgba }) => rgba[3] > 0)
+    .map(pixel => ({ ...pixel, x: pixel.x - 3, y: pixel.y - 1 }));
+  for (const { x, y, expected } of translatedPixels) {
+    assert.deepEqual(pixelAt(output, x, y), expected, 'translated/composited pixel at ' + x + ',' + y);
   }
-  const subjectOffsets = new Set(fixturePixels.map(({ x, y }) => (y * output.width + x) * 4));
+  assert.deepEqual(pixelAt(output, 0, 0), [0, 177, 64, 255], 'hidden RGB beneath zero alpha must not influence centering or color');
+  const subjectOffsets = new Set(translatedPixels.map(({ x, y }) => (y * output.width + x) * 4));
   for (let offset = 0; offset < output.data.length; offset += 4) {
     assert.equal(output.data[offset + 3], 255, 'the downloadable PNG must be fully opaque');
     if (!subjectOffsets.has(offset)) {
@@ -195,71 +227,68 @@ test('uses one image API call and composites a 2304×1728 opaque PNG onto exact 
   }
 });
 
-test('shrinks a tall offset foreground to at most 60% height, centered with its proportions and fur edges preserved', async () => {
+test('centers a tall offset foreground without scaling, resampling, or changing its proportions', async () => {
   const original = { left: 80, top: 20, width: 600, height: 1600 };
-  upstream = () => Response.json({ data: [{ b64_json: foregroundFixture(original) }] });
+  const b64_json = foregroundFixture(original);
+  upstream = () => Response.json({ data: [{ b64_json }] });
   const response = await request('/api/generate', { method: 'POST', body: { images: [image] } });
   assert.equal(response.status, 200, response.body.error);
   const output = decodedOutput(response.body);
-  const bounds = foregroundBounds(output);
-  const maxHeight = Math.floor(1728 * 0.60);
   assert.equal(output.width, 2304);
   assert.equal(output.height, 1728);
-  assert.equal(bounds.height, maxHeight, 'an oversized subject should fit the 1036-pixel height cap');
-  assert.ok(Math.abs(bounds.width - original.width * maxHeight / original.height) <= 1,
-    'width must use the same scale as height, within integer pixel rounding');
-  assert.ok(Math.abs(bounds.left + bounds.right - (output.width - 1)) <= 1,
-    'the resized foreground must be horizontally centered');
-  assert.ok(Math.abs(bounds.top + bounds.bottom - (output.height - 1)) <= 1,
-    'the resized foreground must be vertically centered');
+  const source = PNG.sync.read(Buffer.from(b64_json, 'base64'));
+  const { left, top } = assertCenteredTranslation(output, source, original);
+  assert.equal(left, 852);
+  assert.equal(top, 64);
 
-  const middleY = bounds.top + Math.floor(bounds.height / 2);
-  assert.deepEqual(pixelAt(output, bounds.left + Math.floor(bounds.width * 0.3), middleY), [0, 0, 0, 255],
-    'opaque black fur must survive scaling and must not become background');
-  assert.deepEqual(pixelAt(output, bounds.left + Math.floor(bounds.width * 0.5), middleY), [97, 58, 23, 255]);
-  assert.deepEqual(pixelAt(output, bounds.left + Math.floor(bounds.width * 0.7), middleY), [12, 34, 230, 255]);
-  assert.deepEqual(pixelAt(output, bounds.left + 2, middleY), [100, 138, 57, 255],
+  const middleY = top + Math.floor(original.height / 2);
+  assert.deepEqual(pixelAt(output, left + 180, middleY), [0, 0, 0, 255], 'opaque black fur must stay black');
+  assert.deepEqual(pixelAt(output, left + 300, middleY), [97, 58, 23, 255]);
+  assert.deepEqual(pixelAt(output, left + 420, middleY), [12, 34, 230, 255]);
+  assert.deepEqual(pixelAt(output, left + 2, middleY), [100, 138, 57, 255],
     'the semi-transparent boundary must be alpha-composited once onto #00B140');
-  assert.deepEqual(pixelAt(output, bounds.left + Math.floor(bounds.width / 2), bounds.top + 2), [100, 138, 57, 255]);
-  for (const [x, y] of [[0, 0], [2303, 1727], [80, 20], [bounds.left - 1, middleY]]) {
+  assert.deepEqual(pixelAt(output, left + 300, top + 2), [100, 138, 57, 255]);
+  for (const [x, y] of [[0, 0], [2303, 1727], [80, 20], [left - 1, middleY]]) {
     assert.deepEqual(pixelAt(output, x, y), [0, 177, 64, 255], 'empty canvas stays exactly #00B140');
   }
-  assert.equal(calls.length, 1, 'resizing and compositing must not request another paid generation');
+  assert.equal(calls.length, 1, 'translation and compositing must not request another paid generation');
 });
 
-test('a foreground already at the 60% limit keeps its original size and offset position', async () => {
-  const original = { left: 150, top: 40, width: 120, height: Math.floor(1728 * 0.60) };
-  upstream = () => Response.json({ data: [{ b64_json: foregroundFixture(original) }] });
+test('centers a small odd-sized foreground at integer coordinates without enlarging or smoothing it', async () => {
+  const original = { left: 150, top: 40, width: 121, height: 333 };
+  const b64_json = foregroundFixture(original);
+  upstream = () => Response.json({ data: [{ b64_json }] });
   const response = await request('/api/generate', { method: 'POST', body: { images: [image] } });
   assert.equal(response.status, 200, response.body.error);
   const output = decodedOutput(response.body);
-  assert.deepEqual(foregroundBounds(output), {
-    left: original.left,
-    top: original.top,
-    right: original.left + original.width - 1,
-    bottom: original.top + original.height - 1,
-    width: original.width,
-    height: original.height
-  });
-  assert.deepEqual(pixelAt(output, original.left + 2, original.top + 500), [100, 138, 57, 255]);
-  assert.deepEqual(pixelAt(output, original.left + 60, original.top + 500), [97, 58, 23, 255]);
-  assert.deepEqual(pixelAt(output, 1152, 864), [0, 177, 64, 255], 'a small subject must not be moved to the center');
+  const source = PNG.sync.read(Buffer.from(b64_json, 'base64'));
+  const { left, top } = assertCenteredTranslation(output, source, original);
+  assert.equal(left, 1091);
+  assert.equal(top, 697);
+  assert.deepEqual(pixelAt(output, left + 2, top + 100), [100, 138, 57, 255]);
+  assert.deepEqual(pixelAt(output, left + 60, top + 100), [97, 58, 23, 255]);
+  assert.deepEqual(pixelAt(output, 150, 40), [0, 177, 64, 255], 'the previous offset position must be cleared');
   assert.equal(calls.length, 1);
 });
 
-test('requests a small single-subject transparent wideshot for later #00B140 compositing', async () => {
+test('requests a standing pet at the reference scale with the updated side view, gaze, fur, and green background requirements', async () => {
   const response = await request('/api/generate', { method: 'POST', body: { images: [image] } });
   assert.equal(response.status, 200, response.body.error);
   const prompt = calls[0].options.body.get('prompt');
   assert.match(prompt, /한 마리/);
-  assert.match(prompt, /편안하게 앉아 있는/);
-  assert.match(prompt, /코와 가슴이 화면 왼쪽 앞을 향하는 반좌측/);
+  assert.match(prompt, /네 발로 편안하게 서 있는/);
+  assert.match(prompt, /좌측면[^\n]*10\s*[°도]/);
+  assert.match(prompt, /시선은 카메라를 향/);
   assert.match(prompt, /꼬리가 없는 개체에는 꼬리를 그리지/);
-  assert.match(prompt, /20\s*[°도]/);
+  assert.match(prompt, /확인할 수 없는 꼬리도 임의로 추가하지/);
+  assert.match(prompt, /복부에서 뒷다리 안쪽[^\n]*자연스러운 털/);
+  assert.match(prompt, /생식기나 성별[^\n]*표현하지/);
   assert.match(prompt, /4\s*:\s*3/);
   assert.match(prompt, /고정 와이드숏/);
-  assert.match(prompt, /프레임 높이의 약 35%/);
-  assert.match(prompt, /위아래 여백은 합쳐서 프레임 높이의 60~70%/);
+  assert.match(prompt, /참고 전신 사진[^\n]*크기와 비율을 유지/);
+  assert.match(prompt, /첫 번째 사진을 구도와 크기의 기준/);
+  assert.match(prompt, /화면 중앙에 두고 확대하거나 축소하지/);
+  assert.doesNotMatch(prompt, /35%|60~70%|20\s*[°도]|편안하게 앉아/);
   assert.match(prompt, /투명/);
   assert.match(prompt, /#00B140/i);
   assert.match(prompt, /그림자[\s\S]*반사[\s\S]*제외/);

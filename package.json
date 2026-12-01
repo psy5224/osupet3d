@@ -1,7 +1,7 @@
 {
   "name": "osupet2dvideo",
-  "version": "1.0.5",
-  "appUpdatedAt": "2026-12-01T16:28:38+09:00",
+  "version": "1.0.6",
+  "appUpdatedAt": "2026-12-01T20:38:51+09:00",
   "private": true,
   "scripts": {
     "dev": "node server.js",
