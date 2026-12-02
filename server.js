@@ -12,7 +12,7 @@ const APP_INFO = {
 };
 const OUTPUT_WIDTH = 2304;
 const OUTPUT_HEIGHT = 1728;
-const SUBJECT_HEIGHT_PERCENT = 60;
+const SUBJECT_HEIGHT_PERCENT = 50;
 const BACKGROUND_RGB = { red: 0, green: 177, blue: 64 }; // #00B140
 const MIME = {
   '.html': 'text/html; charset=utf-8',
